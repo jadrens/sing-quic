@@ -807,10 +807,11 @@ func (c *Client) applyAuthCongestion(quicConn *quic.Conn, authResponse protocol.
 	}
 }
 
+const maxZeroRTTReplayBytes = 64 * 1024
+
 func (c *Client) authenticateAndWrapZeroRTT(ctx context.Context, packetConn net.PacketConn, quicConn *quic.Conn, http3Transport *http3.Transport, request *http.Request) (*clientQUICConnection, error) {
-	sendAuth := func(qconn *quic.Conn) (*http3.RequestStream, error) {
-		h3Conn := http3Transport.NewClientConn(qconn)
-		reqStream, err := h3Conn.OpenRequestStream(ctx)
+	sendAuth := func(authCtx context.Context, h3Conn *http3.ClientConn) (*http3.RequestStream, error) {
+		reqStream, err := h3Conn.OpenRequestStream(authCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -823,11 +824,21 @@ func (c *Client) authenticateAndWrapZeroRTT(ctx context.Context, packetConn net.
 		return reqStream, nil
 	}
 
-	reqStream, err := sendAuth(quicConn)
+	wasEarly := false
+	select {
+	case <-quicConn.HandshakeComplete():
+	default:
+		wasEarly = true
+	}
+
+	h3Conn := http3Transport.NewClientConn(quicConn)
+	reqStream, err := sendAuth(ctx, h3Conn)
 	if errors.Is(err, quic.Err0RTTRejected) {
 		quicConn, err = quicConn.NextConnection(ctx)
 		if err == nil {
-			reqStream, err = sendAuth(quicConn)
+			wasEarly = false
+			h3Conn = http3Transport.NewClientConn(quicConn)
+			reqStream, err = sendAuth(ctx, h3Conn)
 		}
 	}
 	if err != nil {
@@ -836,32 +847,18 @@ func (c *Client) authenticateAndWrapZeroRTT(ctx context.Context, packetConn net.
 		return nil, err
 	}
 
-	isEarly := false
-	select {
-	case <-quicConn.HandshakeComplete():
-	default:
-		isEarly = true
-	}
-
 	conn := &clientQUICConnection{
 		quicConn:   quicConn,
 		rawConn:    packetConn,
 		connDone:   make(chan struct{}),
 		udpConnMap: make(map[uint32]*udpPacketConn),
 	}
+	if wasEarly {
+		conn.authDone = make(chan struct{})
+	}
 
-	if !isEarly {
+	if !wasEarly {
 		response, err := reqStream.ReadResponse()
-		if errors.Is(err, quic.Err0RTTRejected) {
-			quicConn, err = quicConn.NextConnection(ctx)
-			if err == nil {
-				conn.quicConn = quicConn
-				reqStream, err = sendAuth(quicConn)
-			}
-			if err == nil {
-				response, err = reqStream.ReadResponse()
-			}
-		}
 		if err != nil {
 			_ = quicConn.CloseWithError(0, "")
 			_ = packetConn.Close()
@@ -889,21 +886,46 @@ func (c *Client) authenticateAndWrapZeroRTT(ctx context.Context, packetConn net.
 		go c.hopLoop(conn)
 	}
 
-	if isEarly {
+	if wasEarly {
 		go func(qconn *quic.Conn, rs *http3.RequestStream) {
-			response, err := rs.ReadResponse()
+			var response *http.Response
+			var err error
+			select {
+			case <-qconn.HandshakeComplete():
+			case <-qconn.Context().Done():
+				err = context.Cause(qconn.Context())
+			}
+			if err == nil {
+				if qconn.ConnectionState().Used0RTT {
+					response, err = rs.ReadResponse()
+				} else {
+					retryCtx, cancel := context.WithTimeout(qconn.Context(), 15*time.Second)
+					defer cancel()
+					qconn, err = qconn.NextConnection(retryCtx)
+					if err == nil {
+						rs, err = sendAuth(retryCtx, http3Transport.NewClientConn(qconn))
+					}
+					if err == nil {
+						response, err = rs.ReadResponse()
+					}
+				}
+			}
 			if err != nil {
+				conn.finishAuth(err)
 				conn.closeWithError(err)
 				return
 			}
 			response.Body.Close()
 			if response.StatusCode != protocol.StatusAuthOK {
-				conn.closeWithError(E.New("authentication failed, status code: ", response.StatusCode))
+				authErr := E.New("authentication failed, status code: ", response.StatusCode)
+				conn.finishAuth(authErr)
+				conn.closeWithError(authErr)
 				return
 			}
 			authResponse := protocol.AuthResponseFromHeader(response.Header)
 			c.applyAuthCongestion(qconn, authResponse)
 			conn.udpDisabled.Store(!authResponse.UDPEnabled)
+			conn.finishAuth(nil)
 		}(quicConn, reqStream)
 	}
 
@@ -916,12 +938,28 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 		return nil, err
 	}
 	stream, err := conn.quicConn.OpenStream()
+	if err != nil && errors.Is(err, quic.Err0RTTRejected) && conn.authDone != nil {
+		select {
+		case <-conn.authDone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if conn.authErr != nil {
+			return nil, conn.authErr
+		}
+		stream, err = conn.quicConn.OpenStream()
+	}
 	if err != nil {
 		return nil, err
+	}
+	var earlyConn *clientQUICConnection
+	if !conn.isAuthDone() {
+		earlyConn = conn
 	}
 	return &clientConn{
 		Stream:      stream,
 		destination: destination,
+		earlyConn:   earlyConn,
 	}, nil
 }
 
@@ -932,6 +970,16 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	conn, err := c.offer(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if conn.authDone != nil {
+		select {
+		case <-conn.authDone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if conn.authErr != nil {
+			return nil, conn.authErr
+		}
 	}
 	if conn.udpDisabled.Load() {
 		return nil, E.New("UDP disabled by server")
@@ -992,10 +1040,35 @@ type clientQUICConnection struct {
 	closeOnce    sync.Once
 	connDone     chan struct{}
 	connErr      error
+	authDone     chan struct{}
+	authErr      error
+	authOnce     sync.Once
 	udpDisabled  atomic.Bool
 	udpAccess    sync.RWMutex
 	udpConnMap   map[uint32]*udpPacketConn
 	udpSessionID uint32
+}
+
+func (c *clientQUICConnection) finishAuth(err error) {
+	if c.authDone == nil {
+		return
+	}
+	c.authOnce.Do(func() {
+		c.authErr = err
+		close(c.authDone)
+	})
+}
+
+func (c *clientQUICConnection) isAuthDone() bool {
+	if c.authDone == nil {
+		return true
+	}
+	select {
+	case <-c.authDone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *clientQUICConnection) active() bool {
@@ -1013,6 +1086,7 @@ func (c *clientQUICConnection) active() bool {
 }
 
 func (c *clientQUICConnection) closeWithError(err error) {
+	c.finishAuth(err)
 	c.closeOnce.Do(func() {
 		c.connErr = err
 		c.udpAccess.Lock()
@@ -1033,18 +1107,90 @@ type clientConn struct {
 	destination    M.Socksaddr
 	requestWritten bool
 	responseRead   bool
+
+	mu            sync.Mutex
+	writeMu       sync.Mutex
+	earlyConn     *clientQUICConnection
+	earlyBuf      []byte
+	earlyOverflow bool
 }
 
 func (c *clientConn) NeedHandshake() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return !c.requestWritten
 }
 
+func (c *clientConn) replayAfter0RTTRejected(origStream *quic.Stream) error {
+	c.mu.Lock()
+	if c.Stream != origStream {
+		c.mu.Unlock()
+		return nil
+	}
+	ec := c.earlyConn
+	c.mu.Unlock()
+	if ec == nil {
+		return quic.Err0RTTRejected
+	}
+	if ec.authDone != nil {
+		<-ec.authDone
+		if ec.authErr != nil {
+			return ec.authErr
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Stream != origStream {
+		return nil
+	}
+	if c.earlyOverflow {
+		c.earlyConn = nil
+		c.earlyBuf = nil
+		return quic.Err0RTTRejected
+	}
+	newStream, err := ec.quicConn.OpenStream()
+	if err != nil {
+		return err
+	}
+	if len(c.earlyBuf) > 0 {
+		if _, err := newStream.Write(c.earlyBuf); err != nil {
+			newStream.CancelRead(0)
+			newStream.CancelWrite(0)
+			return err
+		}
+	}
+	c.Stream = newStream
+	c.earlyConn = nil
+	c.earlyBuf = nil
+	return nil
+}
+
 func (c *clientConn) Read(p []byte) (n int, err error) {
-	if c.responseRead {
-		n, err = c.Stream.Read(p)
+	c.mu.Lock()
+	s := c.Stream
+	hasEarly := c.earlyConn != nil
+	respRead := c.responseRead
+	c.mu.Unlock()
+
+	if respRead {
+		n, err = s.Read(p)
 		return n, baderror.WrapQUIC(err)
 	}
-	status, errorMessage, err := protocol.ReadTCPResponse(c.Stream)
+	status, errorMessage, err := protocol.ReadTCPResponse(s)
+	if err != nil && hasEarly && errors.Is(err, quic.Err0RTTRejected) {
+		c.writeMu.Lock()
+		replayErr := c.replayAfter0RTTRejected(s)
+		if replayErr != nil {
+			c.writeMu.Unlock()
+			return 0, baderror.WrapQUIC(replayErr)
+		}
+		c.mu.Lock()
+		s = c.Stream
+		c.mu.Unlock()
+		c.writeMu.Unlock()
+		status, errorMessage, err = protocol.ReadTCPResponse(s)
+	}
 	if err != nil {
 		return 0, baderror.WrapQUIC(err)
 	}
@@ -1052,24 +1198,58 @@ func (c *clientConn) Read(p []byte) (n int, err error) {
 		err = E.New("remote error: ", errorMessage)
 		return
 	}
+	c.mu.Lock()
 	c.responseRead = true
-	n, err = c.Stream.Read(p)
+	c.earlyConn = nil
+	c.earlyBuf = nil
+	c.mu.Unlock()
+	n, err = s.Read(p)
 	return n, baderror.WrapQUIC(err)
 }
 
 func (c *clientConn) Write(p []byte) (n int, err error) {
-	if !c.requestWritten {
-		buffer := protocol.WriteTCPRequest(c.destination.String(), p)
-		defer buffer.Release()
-		_, err = c.Stream.Write(buffer.Bytes())
-		if err != nil {
-			return
-		}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	var data []byte
+	c.mu.Lock()
+	needReq := !c.requestWritten
+	if needReq {
 		c.requestWritten = true
+	}
+	c.mu.Unlock()
+
+	if needReq {
+		buffer := protocol.WriteTCPRequest(c.destination.String(), p)
+		data = append([]byte(nil), buffer.Bytes()...)
+		buffer.Release()
+	} else {
+		data = p
+	}
+
+	c.mu.Lock()
+	if c.earlyConn != nil {
+		if len(c.earlyBuf)+len(data) <= maxZeroRTTReplayBytes {
+			c.earlyBuf = append(c.earlyBuf, data...)
+		} else {
+			c.earlyOverflow = true
+		}
+	}
+	s := c.Stream
+	hasEarly := c.earlyConn != nil
+	c.mu.Unlock()
+
+	_, err = s.Write(data)
+	if err != nil && hasEarly && errors.Is(err, quic.Err0RTTRejected) {
+		if replayErr := c.replayAfter0RTTRejected(s); replayErr != nil {
+			return 0, baderror.WrapQUIC(replayErr)
+		}
 		return len(p), nil
 	}
-	n, err = c.Stream.Write(p)
-	return n, baderror.WrapQUIC(err)
+	if err != nil {
+		return 0, baderror.WrapQUIC(err)
+	}
+	return len(p), nil
 }
 
 func (c *clientConn) LocalAddr() net.Addr {
@@ -1081,10 +1261,34 @@ func (c *clientConn) RemoteAddr() net.Addr {
 }
 
 func (c *clientConn) Close() error {
-	c.Stream.CancelRead(0)
-	err := c.Stream.Close()
+	c.mu.Lock()
+	s := c.Stream
+	c.mu.Unlock()
+	s.CancelRead(0)
+	err := s.Close()
 	// quic-go's Stream.Close does not unblock a Write blocked on flow control,
 	// but a past write deadline does; buffered data and the FIN are unaffected.
-	c.Stream.SetWriteDeadline(time.Now())
+	s.SetWriteDeadline(time.Now())
 	return err
+}
+
+func (c *clientConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	s := c.Stream
+	c.mu.Unlock()
+	return s.SetDeadline(t)
+}
+
+func (c *clientConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	s := c.Stream
+	c.mu.Unlock()
+	return s.SetReadDeadline(t)
+}
+
+func (c *clientConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	s := c.Stream
+	c.mu.Unlock()
+	return s.SetWriteDeadline(t)
 }

@@ -2,6 +2,7 @@ package hysteria2
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/http"
@@ -28,29 +30,15 @@ import (
 )
 
 type ClientOptions struct {
-	Context        context.Context
-	QuicDialer     qtls.QuicDialer
-	PacketListener qtls.PacketDialer
-	Logger         logger.Logger
-	BrutalDebug    bool
-	ServerAddress  M.Socksaddr
-	ServerPorts    []uint16
-	HopInterval    time.Duration
-	HopIntervalMax time.Duration
-	// HopNoReplyTimeout: with port hopping, hop immediately when packets have
-	// been sent but nothing has been received for this long (0 = disabled).
-	HopNoReplyTimeout time.Duration
-	// HopNoReplyPackets: minimum packets sent during the silent period before
-	// hopping (0 = default 3). Keep it low: on a dead path QUIC backs off and
-	// only sends a few probes.
-	HopNoReplyPackets uint64
-	// HopPreferPort: a "home" port (e.g. 443, need not be in ServerPorts).
-	// Connections start there and stay there without interval hopping; when
-	// it stops answering they move to ServerPorts and retry home after
-	// HopPreferRetry, doubling up to HopPreferRetryMax while it keeps failing.
-	HopPreferPort      uint16
-	HopPreferRetry     time.Duration
-	HopPreferRetryMax  time.Duration
+	Context            context.Context
+	QuicDialer         qtls.QuicDialer
+	PacketListener     qtls.PacketDialer
+	Logger             logger.Logger
+	BrutalDebug        bool
+	ServerAddress      M.Socksaddr
+	ServerPorts        []uint16
+	HopInterval        time.Duration
+	HopIntervalMax     time.Duration
 	SendBPS            uint64
 	ReceiveBPS         uint64
 	SalamanderPassword string
@@ -65,6 +53,7 @@ type ClientOptions struct {
 	SetBBRCongestion   SetCongestionControllerFunc
 	UdpMTU             int
 	HandshakeTimeout   time.Duration
+	EnableZeroRTT      bool
 }
 
 type Client struct {
@@ -77,11 +66,6 @@ type Client struct {
 	serverPorts        []uint16
 	hopInterval        time.Duration
 	hopIntervalMax     time.Duration
-	hopNoReplyTimeout  time.Duration
-	hopNoReplyPackets  uint64
-	hopPreferPort      uint16
-	hopPreferRetry     time.Duration
-	hopPreferRetryMax  time.Duration
 	sendBPS            uint64
 	receiveBPS         uint64
 	salamanderPassword string
@@ -97,15 +81,11 @@ type Client struct {
 	setBBRCongestion   SetCongestionControllerFunc
 	udpMTU             int
 	handshakeTimeout   time.Duration
+	enableZeroRTT      bool
 
 	connAccess sync.Mutex
 	conn       *clientQUICConnection
 	pending    *clientOffer
-
-	// preferred-port state, shared by all connections of this client
-	preferAccess  sync.Mutex
-	preferRetryAt time.Time     // don't use the preferred port before this
-	preferBackoff time.Duration // current retry delay; 0 = it works
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -155,20 +135,6 @@ func NewClient(options ClientOptions) (*Client, error) {
 			return nil, E.New("gecko: invalid packet size range")
 		}
 	}
-	if options.HopPreferPort != 0 {
-		if len(options.ServerPorts) == 0 {
-			return nil, E.New("hop prefer port requires server ports")
-		}
-		if options.HopPreferRetry <= 0 {
-			options.HopPreferRetry = DefaultHopPreferRetry
-		}
-		if options.HopPreferRetryMax < options.HopPreferRetry {
-			options.HopPreferRetryMax = DefaultHopPreferRetryMax
-			if options.HopPreferRetryMax < options.HopPreferRetry {
-				options.HopPreferRetryMax = options.HopPreferRetry
-			}
-		}
-	}
 	var controlClient *realm.ControlClient
 	if options.RealmOptions != nil {
 		var err error
@@ -187,11 +153,6 @@ func NewClient(options ClientOptions) (*Client, error) {
 		serverPorts:        options.ServerPorts,
 		hopInterval:        options.HopInterval,
 		hopIntervalMax:     options.HopIntervalMax,
-		hopNoReplyTimeout:  options.HopNoReplyTimeout,
-		hopNoReplyPackets:  options.HopNoReplyPackets,
-		hopPreferPort:      options.HopPreferPort,
-		hopPreferRetry:     options.HopPreferRetry,
-		hopPreferRetryMax:  options.HopPreferRetryMax,
 		sendBPS:            options.SendBPS,
 		receiveBPS:         options.ReceiveBPS,
 		salamanderPassword: options.SalamanderPassword,
@@ -207,6 +168,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		setBBRCongestion:   options.SetBBRCongestion,
 		udpMTU:             options.UdpMTU,
 		handshakeTimeout:   options.HandshakeTimeout,
+		enableZeroRTT:      options.EnableZeroRTT,
 	}
 	return client, nil
 }
@@ -218,178 +180,23 @@ func (c *Client) nextHopInterval() time.Duration {
 	return c.hopInterval + time.Duration(randv2.Int64N(int64(c.hopIntervalMax-c.hopInterval)+1))
 }
 
-const (
-	hopCheckInterval = 500 * time.Millisecond
-	// A single trailing ACK-only packet is never answered by the peer, so only
-	// treat silence as a dead path once QUIC has kept sending (retransmissions,
-	// PTO probes, keep-alives) without getting anything back.
-	hopNoReplyDefaultPackets = 3
-
-	DefaultHopPreferRetry    = 5 * time.Minute
-	DefaultHopPreferRetryMax = time.Hour
-
-	defaultPreferHandshakeTimeout = 3 * time.Second
-)
-
-// preferUsable reports whether the preferred port may be used now.
-func (c *Client) preferUsable() bool {
-	if c.hopPreferPort == 0 {
-		return false
-	}
-	c.preferAccess.Lock()
-	defer c.preferAccess.Unlock()
-	return !time.Now().Before(c.preferRetryAt)
-}
-
-// preferFailed backs off from the preferred port: first retry after
-// hopPreferRetry, doubling up to hopPreferRetryMax.
-func (c *Client) preferFailed(reason string) {
-	c.preferAccess.Lock()
-	if c.preferBackoff == 0 {
-		c.preferBackoff = c.hopPreferRetry
-	} else {
-		c.preferBackoff *= 2
-		if c.preferBackoff > c.hopPreferRetryMax {
-			c.preferBackoff = c.hopPreferRetryMax
-		}
-	}
-	backoff := c.preferBackoff
-	c.preferRetryAt = time.Now().Add(backoff)
-	c.preferAccess.Unlock()
-	c.logger.Info("preferred port ", c.hopPreferPort, " failed (", reason, "), retry in ", backoff)
-}
-
-// preferHealthy resets the backoff once the preferred port has worked for a while.
-func (c *Client) preferHealthy() {
-	c.preferAccess.Lock()
-	defer c.preferAccess.Unlock()
-	if c.preferBackoff != 0 {
-		c.preferBackoff = 0
-		c.logger.Debug("preferred port ", c.hopPreferPort, " is healthy again")
-	}
-}
-
-func (c *Client) randomServerPort(exclude int) int {
-	port := int(c.serverPorts[randv2.IntN(len(c.serverPorts))])
-	for len(c.serverPorts) > 1 && port == exclude {
-		port = int(c.serverPorts[randv2.IntN(len(c.serverPorts))])
-	}
-	return port
-}
-
 func (c *Client) hopLoop(conn *clientQUICConnection) {
+	timer := time.NewTimer(c.nextHopInterval())
+	defer timer.Stop()
 	c.logger.Debug("Entering hop loop ...")
 	remoteAddr, ok := conn.quicConn.RemoteAddr().(*net.UDPAddr)
 	if !ok || remoteAddr == nil {
 		c.logger.Error("Failed to get remote address for hop", remoteAddr)
 		return
 	}
-	prefer := int(c.hopPreferPort)
-	currentPort := remoteAddr.Port
-	onPrefer := func() bool { return prefer != 0 && currentPort == prefer }
-	preferSince := time.Now() // when we (last) arrived on the preferred port
-
-	var timer *time.Timer
-	var timerC <-chan time.Time
-	if c.hopInterval > 0 {
-		timer = time.NewTimer(c.nextHopInterval())
-		defer timer.Stop()
-		timerC = timer.C
-	}
-
-	hopTo := func(port int, reason string) {
-		currentPort = port
-		targetAddr := *remoteAddr // make a copy
-		targetAddr.Port = port    // only change port
-		conn.quicConn.SetRemoteAddr(&targetAddr)
-		if onPrefer() {
-			preferSince = time.Now()
-		}
-		c.logger.Debug("Hopped to ", &targetAddr, " (", reason, ")")
-		if timer != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(c.nextHopInterval())
-		}
-	}
-
-	// Periodic check: the no-reply watchdog (poll QUIC packet counters; when
-	// packets keep going out but nothing has come back for hopNoReplyTimeout
-	// the port is probably being dropped, so hop right away) and the return
-	// to the preferred port.
-	var checkC <-chan time.Time
-	if c.hopNoReplyTimeout > 0 || prefer != 0 {
-		ticker := time.NewTicker(hopCheckInterval)
-		defer ticker.Stop()
-		checkC = ticker.C
-	}
-	minPackets := c.hopNoReplyPackets
-	if minPackets == 0 {
-		minPackets = hopNoReplyDefaultPackets
-	}
-	stats := conn.quicConn.ConnectionStats()
-	lastSent, lastRecv := stats.PacketsSent, stats.PacketsReceived
-	var (
-		waitingSince time.Time // first send after the last receive
-		waitSentBase uint64    // PacketsSent just before waitingSince
-		lastSendAt   time.Time
-	)
-
 	for {
 		select {
-		case <-timerC:
-			if onPrefer() {
-				// stay on the preferred port while it works
-				timer.Reset(c.nextHopInterval())
-				continue
-			}
-			hopTo(c.randomServerPort(currentPort), "interval")
-			waitingSince = time.Time{}
-			continue
-		case now := <-checkC:
-			stats = conn.quicConn.ConnectionStats()
-			sent, recv := stats.PacketsSent, stats.PacketsReceived
-			switch {
-			case recv != lastRecv:
-				waitingSince = time.Time{}
-			case sent != lastSent:
-				if waitingSince.IsZero() {
-					waitingSince, waitSentBase = now, lastSent
-				}
-			case !waitingSince.IsZero() && now.Sub(lastSendAt) >= c.hopNoReplyTimeout:
-				// we went quiet ourselves (e.g. a trailing ACK): nothing is owed
-				waitingSince = time.Time{}
-			}
-			if sent != lastSent {
-				lastSendAt = now
-			}
-			lastSent, lastRecv = sent, recv
-
-			if c.hopNoReplyTimeout > 0 && !waitingSince.IsZero() &&
-				now.Sub(waitingSince) >= c.hopNoReplyTimeout && sent-waitSentBase >= minPackets {
-				reason := "no reply for " + now.Sub(waitingSince).Truncate(time.Millisecond).String()
-				if onPrefer() {
-					c.preferFailed(reason)
-				}
-				hopTo(c.randomServerPort(currentPort), reason)
-				waitingSince = time.Time{}
-				continue
-			}
-			if prefer == 0 {
-				continue
-			}
-			if onPrefer() {
-				if now.Sub(preferSince) >= c.hopPreferRetry {
-					c.preferHealthy()
-				}
-			} else if c.preferUsable() {
-				hopTo(prefer, "back to preferred port")
-				waitingSince = time.Time{}
-			}
+		case <-timer.C:
+			targetAddr := *remoteAddr                                             // make a copy
+			targetAddr.Port = int(c.serverPorts[randv2.IntN(len(c.serverPorts))]) // only change port
+			conn.quicConn.SetRemoteAddr(&targetAddr)
+			c.logger.Debug("Hopped to ", &targetAddr)
+			timer.Reset(c.nextHopInterval())
 			continue
 		case <-c.ctx.Done():
 		case <-conn.quicConn.Context().Done():
@@ -496,25 +303,6 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	}
 	serverAddr := c.serverAddress
 	if len(c.serverPorts) > 0 { // randomize select a port from serverPorts
-		if c.preferUsable() {
-			// Give the preferred port a bounded handshake so a blocked port
-			// still leaves time to fall back to the hopping ports.
-			timeout := c.hopNoReplyTimeout
-			if timeout <= 0 {
-				timeout = defaultPreferHandshakeTimeout
-			}
-			preferCtx, cancel := context.WithTimeout(ctx, timeout)
-			serverAddr.Port = c.hopPreferPort
-			conn, err := c.authenticateAndWrap(preferCtx, c.packetDialer, serverAddr)
-			cancel()
-			if err == nil {
-				return conn, nil
-			}
-			c.preferFailed("handshake: " + err.Error())
-			if ctx.Err() != nil {
-				return nil, err
-			}
-		}
 		serverAddr.Port = c.serverPorts[randv2.IntN(len(c.serverPorts))]
 	}
 	return c.authenticateAndWrap(ctx, c.packetDialer, serverAddr)
@@ -751,6 +539,9 @@ func (c *Client) authenticateAndWrap(ctx context.Context, packetDialer qtls.Pack
 		Header: make(http.Header),
 	}
 	protocol.AuthRequestToHeader(request.Header, protocol.AuthRequest{Auth: c.password, Rx: c.receiveBPS})
+	if c.enableZeroRTT {
+		return c.authenticateAndWrapZeroRTT(ctx, packetConn, quicConn, http3Transport, request)
+	}
 	response, err := http3Transport.RoundTrip(request.WithContext(ctx))
 	if err != nil {
 		_ = quicConn.CloseWithError(0, "")
@@ -764,6 +555,28 @@ func (c *Client) authenticateAndWrap(ctx context.Context, packetDialer qtls.Pack
 		return nil, E.New("authentication failed, status code: ", response.StatusCode)
 	}
 	authResponse := protocol.AuthResponseFromHeader(response.Header)
+	c.applyAuthCongestion(quicConn, authResponse)
+	conn := &clientQUICConnection{
+		quicConn:   quicConn,
+		rawConn:    packetConn,
+		connDone:   make(chan struct{}),
+		udpConnMap: make(map[uint32]*udpPacketConn),
+	}
+	conn.udpDisabled.Store(!authResponse.UDPEnabled)
+	if !c.udpDisabled {
+		go c.loopMessages(conn)
+	}
+	go func() {
+		<-quicConn.Context().Done()
+		conn.closeWithError(context.Cause(quicConn.Context()))
+	}()
+	if c.hopInterval > 0 {
+		go c.hopLoop(conn)
+	}
+	return conn, nil
+}
+
+func (c *Client) applyAuthCongestion(quicConn *quic.Conn, authResponse protocol.AuthResponse) {
 	actualTx := authResponse.Rx
 	if actualTx == 0 || actualTx > c.sendBPS {
 		actualTx = c.sendBPS
@@ -775,13 +588,79 @@ func (c *Client) authenticateAndWrap(ctx context.Context, packetDialer qtls.Pack
 			c.setBBRCongestion(quicConn)
 		}
 	}
-	conn := &clientQUICConnection{
-		quicConn:    quicConn,
-		rawConn:     packetConn,
-		connDone:    make(chan struct{}),
-		udpDisabled: !authResponse.UDPEnabled,
-		udpConnMap:  make(map[uint32]*udpPacketConn),
+}
+
+func (c *Client) authenticateAndWrapZeroRTT(ctx context.Context, packetConn net.PacketConn, quicConn *quic.Conn, http3Transport *http3.Transport, request *http.Request) (*clientQUICConnection, error) {
+	sendAuth := func(qconn *quic.Conn) (*http3.RequestStream, error) {
+		h3Conn := http3Transport.NewClientConn(qconn)
+		reqStream, err := h3Conn.OpenRequestStream(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := reqStream.SendRequestHeader(request); err != nil {
+			return nil, err
+		}
+		if err := reqStream.Close(); err != nil {
+			return nil, err
+		}
+		return reqStream, nil
 	}
+
+	reqStream, err := sendAuth(quicConn)
+	if errors.Is(err, quic.Err0RTTRejected) {
+		quicConn, err = quicConn.NextConnection(ctx)
+		if err == nil {
+			reqStream, err = sendAuth(quicConn)
+		}
+	}
+	if err != nil {
+		_ = quicConn.CloseWithError(0, "")
+		_ = packetConn.Close()
+		return nil, err
+	}
+
+	isEarly := false
+	select {
+	case <-quicConn.HandshakeComplete():
+	default:
+		isEarly = true
+	}
+
+	conn := &clientQUICConnection{
+		quicConn:   quicConn,
+		rawConn:    packetConn,
+		connDone:   make(chan struct{}),
+		udpConnMap: make(map[uint32]*udpPacketConn),
+	}
+
+	if !isEarly {
+		response, err := reqStream.ReadResponse()
+		if errors.Is(err, quic.Err0RTTRejected) {
+			quicConn, err = quicConn.NextConnection(ctx)
+			if err == nil {
+				conn.quicConn = quicConn
+				reqStream, err = sendAuth(quicConn)
+			}
+			if err == nil {
+				response, err = reqStream.ReadResponse()
+			}
+		}
+		if err != nil {
+			_ = quicConn.CloseWithError(0, "")
+			_ = packetConn.Close()
+			return nil, err
+		}
+		response.Body.Close()
+		if response.StatusCode != protocol.StatusAuthOK {
+			_ = quicConn.CloseWithError(0, "")
+			_ = packetConn.Close()
+			return nil, E.New("authentication failed, status code: ", response.StatusCode)
+		}
+		authResponse := protocol.AuthResponseFromHeader(response.Header)
+		c.applyAuthCongestion(quicConn, authResponse)
+		conn.udpDisabled.Store(!authResponse.UDPEnabled)
+	}
+
 	if !c.udpDisabled {
 		go c.loopMessages(conn)
 	}
@@ -789,9 +668,28 @@ func (c *Client) authenticateAndWrap(ctx context.Context, packetDialer qtls.Pack
 		<-quicConn.Context().Done()
 		conn.closeWithError(context.Cause(quicConn.Context()))
 	}()
-	if len(c.serverPorts) > 0 && (c.hopInterval > 0 || c.hopNoReplyTimeout > 0 || c.hopPreferPort != 0) {
+	if c.hopInterval > 0 {
 		go c.hopLoop(conn)
 	}
+
+	if isEarly {
+		go func(qconn *quic.Conn, rs *http3.RequestStream) {
+			response, err := rs.ReadResponse()
+			if err != nil {
+				conn.closeWithError(err)
+				return
+			}
+			response.Body.Close()
+			if response.StatusCode != protocol.StatusAuthOK {
+				conn.closeWithError(E.New("authentication failed, status code: ", response.StatusCode))
+				return
+			}
+			authResponse := protocol.AuthResponseFromHeader(response.Header)
+			c.applyAuthCongestion(qconn, authResponse)
+			conn.udpDisabled.Store(!authResponse.UDPEnabled)
+		}(quicConn, reqStream)
+	}
+
 	return conn, nil
 }
 
@@ -818,7 +716,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if conn.udpDisabled {
+	if conn.udpDisabled.Load() {
 		return nil, E.New("UDP disabled by server")
 	}
 	var sessionID uint32
@@ -877,7 +775,7 @@ type clientQUICConnection struct {
 	closeOnce    sync.Once
 	connDone     chan struct{}
 	connErr      error
-	udpDisabled  bool
+	udpDisabled  atomic.Bool
 	udpAccess    sync.RWMutex
 	udpConnMap   map[uint32]*udpPacketConn
 	udpSessionID uint32
